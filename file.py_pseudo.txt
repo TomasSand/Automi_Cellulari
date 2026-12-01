@@ -1,0 +1,216 @@
+IMPORT mne
+
+IMPORT yasa
+
+from brainflow IMPORT DataFilter, DetrendOperations, FilterTypes, WaveletTypes, WaveletDenoisingTypes, ThresholdTypes, \
+
+    WaveletExtensionTypes, NoiseEstimationLevelTypes
+
+from mne IMPORT compute_raw_covariance
+
+from mne.preprocessing IMPORT EOGRegression
+
+from scipy.signal IMPORT welch
+
+from mne.preprocessing IMPORT Xdawn
+
+IMPORT asrpy
+
+IMPORT numpy as np
+
+
+
+
+
+DEFINE FUNCTION denoising(data):
+
+    SET exg_channels TO [0, 1, 2, 3]
+
+    SET sampling_rate TO 256
+
+    FOR count, channel IN enumerate(exg_channels):
+
+        # plot timeseries
+
+        DataFilter.detrend(data[channel], DetrendOperations.CONSTANT.value)
+
+        DataFilter.perform_bandpass(data[channel], sampling_rate, 1.0, 30.0, 2,
+
+                                    FilterTypes.BUTTERWORTH.value, 0)
+
+        DataFilter.perform_bandstop(data[channel], sampling_rate, 48.0, 52.0, 2,
+
+                                    FilterTypes.BUTTERWORTH.value, 0)
+
+        DataFilter.perform_bandstop(data[channel], sampling_rate, 58.0, 62.0, 2,
+
+                                    FilterTypes.BUTTERWORTH.value, 0)
+
+
+
+    RETURN data
+
+
+
+
+
+DEFINE FUNCTION regression(data):
+
+    SET data TO data * 1e-6  # BrainFlow RETURNs uV, convert to V FOR MNE
+
+    SET ch_names TO ['AF3', 'P9', 'P10', 'AF4']
+
+    SET ch_types TO ['eeg', 'eeg', 'eeg', 'eeg']
+
+    SET sfreq TO 256.0
+
+    SET info TO mne.create_info(ch_names=ch_names, sfreq=sfreq, ch_types=ch_types)
+
+    SET raw TO mne.io.RawArray(data, info)
+
+    raw.set_montage('standard_1020')
+
+    # raw.filter(l_freq=1, h_freq=30)
+
+
+
+    SET onset_fake TO np.arange(start=0, stop=raw.times.max(), step=1)
+
+    SET duration_fake TO 0.01
+
+    SET marker_fake TO ['fake_marker'] * len(onset_fake)
+
+    SET fake_annotation TO mne.Annotations(onset=onset_fake,
+
+                                      duration=duration_fake,
+
+                                      description=marker_fake,
+
+                                      orig_time=raw.info['meas_date'])
+
+
+
+    raw.set_annotations(fake_annotation)  # add to existing
+
+
+
+    SET eog_channels TO ["AF3", 'AF4']
+
+    raw.set_channel_types({ch: "eog" FOR ch IN eog_channels})
+
+
+
+    SET flat_criteria TO dict(eeg=1e-6)
+
+    SET stronger_reject_criteria TO dict(eog=50e-6)
+
+
+
+    SET events, event_dict TO mne.events_from_annotations(raw)
+
+    SET event_dict_3 TO {'fake_marker': 1}
+
+    SET epochs TO mne.Epochs(raw, events, tmin=0, tmax=0.9,
+
+                        reject=stronger_reject_criteria,
+
+                        flat=flat_criteria,
+
+                        event_id=event_dict_3, baseline=None, preload=True)
+
+
+
+    SET no_eog_channels TO ["AF3", 'AF4']
+
+    raw.set_channel_types({ch: "eog" FOR ch IN no_eog_channels})
+
+
+
+    # Estimates signal covariance
+
+    SET signal_cov TO compute_raw_covariance(raw)
+
+
+
+    # Xdawn instance
+
+    SET xd TO Xdawn(n_components=4, signal_cov=signal_cov)
+
+
+
+    # Fit xdawn
+
+    xd.fit(epochs)
+
+    SET epochs TO xd.apply(epochs)
+
+
+
+    SET data TO epochs['fake_marker'].to_data_frame()
+
+    SET data TO data[['AF3', 'P9', 'P10', 'AF4']]
+
+    SET data TO data.to_numpy().T
+
+    SET data TO data * 1e-6
+
+
+
+    SET ch_names TO ['AF3', 'P9', 'P10', 'AF4']
+
+    SET ch_types TO ['eeg'] * 4
+
+    SET sfreq TO 256
+
+    SET info TO mne.create_info(ch_names=ch_names, sfreq=sfreq, ch_types=ch_types)
+
+    SET raw TO mne.io.RawArray(data, info)
+
+    raw.set_montage('standard_1020')
+
+
+
+
+
+    SET # asr TO asrpy.ASR(sfreq=raw.info["sfreq"], cutoff=30)
+
+    # asr.fit(raw)
+
+    SET # raw TO asr.transform(raw)
+
+
+
+    RETURN raw
+
+
+
+
+
+DEFINE FUNCTION extract_band(raw):
+
+    SET sfreq TO raw.info['sfreq']
+
+    SET data TO raw.get_data() * 1e6
+
+
+
+    SET win TO int(4 * sfreq)  # Window size is set to 4 seconds
+
+    SET freqs, psd TO welch(data, sfreq, nperseg=win, axis=-1)
+
+
+
+    SET bands TO [(1, 4, 'Delta'), (4, 8, 'Theta'), (8, 12, 'Alpha'),
+
+             (12, 16, 'Sigma'), (16, 30, 'Beta')]
+
+
+
+    # Calculate the bandpower on 3-D PSD array
+
+    SET bandpower TO yasa.bandpower_from_psd_ndarray(psd, freqs, bands)
+
+
+
+    RETURN bandpower
+
